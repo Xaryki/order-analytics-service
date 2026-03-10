@@ -112,4 +112,36 @@ class OrderProjectionHandlerTest {
         assertThat(rs.getInt("items_count")).isEqualTo(2);
         assertThat(rs.getBigDecimal("total_price")).isEqualByComparingTo(new BigDecimal("100.00"));
     }
+
+    @Test
+    @Order(6)
+    void shouldIgnoreDuplicateItemAddedWithSameTimestamp() throws Exception {
+        handler.handle(new OrderCreated("ORD-300", "USER-3", Instant.parse("2024-03-01T10:00:00Z")), connection);
+
+        var itemAdded = new ItemAdded("ORD-300", "Laptop", new BigDecimal("500.00"), 1, Instant.parse("2024-03-01T10:01:00Z"));
+        assertThat(handler.handle(itemAdded, connection)).isEqualTo(HandleResult.APPLIED);
+        assertThat(handler.handle(itemAdded, connection)).isEqualTo(HandleResult.IGNORED);
+
+        ResultSet rs = connection.createStatement().executeQuery(
+                "SELECT items_count, total_price FROM orders_projection WHERE order_id = 'ORD-300'");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getInt("items_count")).isEqualTo(1);
+        assertThat(rs.getBigDecimal("total_price")).isEqualByComparingTo(new BigDecimal("500.00"));
+    }
+
+    @Test
+    @Order(7)
+    void shouldIgnoreOlderStatusChangedEvent() throws Exception {
+        handler.handle(new OrderCreated("ORD-400", "USER-4", Instant.parse("2024-04-01T10:00:00Z")), connection);
+
+        assertThat(handler.handle(new StatusChanged("ORD-400", "shipped", Instant.parse("2024-04-01T12:00:00Z")), connection))
+                .isEqualTo(HandleResult.APPLIED);
+        assertThat(handler.handle(new StatusChanged("ORD-400", "paid", Instant.parse("2024-04-01T11:00:00Z")), connection))
+                .isEqualTo(HandleResult.IGNORED);
+
+        ResultSet rs = connection.createStatement().executeQuery(
+                "SELECT status FROM orders_projection WHERE order_id = 'ORD-400'");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getString("status")).isEqualTo("shipped");
+    }
 }

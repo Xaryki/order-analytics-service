@@ -7,7 +7,15 @@ import java.sql.SQLException;
 
 public interface ProjectionHandler {
 
-    void handle(DomainEvent event, Connection connection) throws SQLException;
+    HandleResult handle(DomainEvent event, Connection connection) throws SQLException;
 
     boolean supports(DomainEvent event);
+
+    default boolean isPrimaryHandler() {
+        return false;
+    }
+
+    default boolean requiresAppliedPrimaryHandler() {
+        return false;
+    }
 }

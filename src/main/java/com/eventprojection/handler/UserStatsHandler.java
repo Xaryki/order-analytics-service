@@ -34,6 +34,11 @@ public class UserStatsHandler implements ProjectionHandler {
             """;
 
     @Override
+    public boolean requiresAppliedPrimaryHandler() {
+        return true;
+    }
+
+    @Override
     public boolean supports(DomainEvent event) {
         return event instanceof OrderCreated
                 || event instanceof OrderCancelled
@@ -41,38 +46,47 @@ public class UserStatsHandler implements ProjectionHandler {
     }
 
     @Override
-    public void handle(DomainEvent event, Connection connection) throws SQLException {
-        switch (event) {
+    public HandleResult handle(DomainEvent event, Connection connection) throws SQLException {
+        return switch (event) {
             case OrderCreated e -> handleOrderCreated(e, connection);
             case OrderCancelled e -> handleOrderCancelled(e, connection);
             case StatusChanged e when "delivered".equals(e.newStatus()) -> handleDelivered(e, connection);
-            default -> { /* ignored — supports() filters */ }
-        }
+            default -> HandleResult.IGNORED;
+        };
     }
 
-    private void handleOrderCreated(OrderCreated event, Connection connection) throws SQLException {
+    private HandleResult handleOrderCreated(OrderCreated event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPSERT_ON_CREATE)) {
             ps.setString(1, event.userId());
             ps.setTimestamp(2, Timestamp.from(event.timestamp()));
-            ps.executeUpdate();
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("User stats updated on order create: userId={}", event.userId());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("User stats updated on order create: userId={}, result={}", event.userId(), result);
+        return result;
     }
 
-    private void handleOrderCancelled(OrderCancelled event, Connection connection) throws SQLException {
+    private HandleResult handleOrderCancelled(OrderCancelled event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPDATE_ON_CANCELLED)) {
             ps.setString(1, event.orderId());
-            ps.executeUpdate();
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("User stats updated on cancel: orderId={}", event.orderId());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("User stats updated on cancel: orderId={}, result={}", event.orderId(), result);
+        return result;
     }
 
-    private void handleDelivered(StatusChanged event, Connection connection) throws SQLException {
+    private HandleResult handleDelivered(StatusChanged event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPDATE_ON_DELIVERED)) {
             ps.setString(1, event.orderId());
             ps.setString(2, event.orderId());
-            ps.executeUpdate();
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("User stats updated on delivery: orderId={}", event.orderId());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("User stats updated on delivery: orderId={}, result={}", event.orderId(), result);
+        return result;
     }
 }

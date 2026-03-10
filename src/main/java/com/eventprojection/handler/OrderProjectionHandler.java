@@ -25,26 +25,32 @@ public class OrderProjectionHandler implements ProjectionHandler {
             VALUES (?, ?, 0, 0.00, 'created', ?, ?)
             ON CONFLICT (order_id) DO UPDATE
             SET user_id = EXCLUDED.user_id,
-                updated_at = GREATEST(orders_projection.updated_at, EXCLUDED.updated_at)
+                updated_at = EXCLUDED.updated_at
+            WHERE orders_projection.updated_at < EXCLUDED.updated_at
             """;
 
     private static final String UPDATE_ITEM_ADDED = """
             UPDATE orders_projection
             SET items_count = items_count + ?, total_price = total_price + ?, updated_at = ?
-            WHERE order_id = ?
+            WHERE order_id = ? AND updated_at < ?
             """;
 
     private static final String UPDATE_STATUS = """
             UPDATE orders_projection
             SET status = ?, updated_at = ?
-            WHERE order_id = ?
+            WHERE order_id = ? AND updated_at < ?
             """;
 
     private static final String UPDATE_CANCELLED = """
             UPDATE orders_projection
             SET status = 'cancelled', updated_at = ?
-            WHERE order_id = ?
+            WHERE order_id = ? AND updated_at < ?
             """;
+
+    @Override
+    public boolean isPrimaryHandler() {
+        return true;
+    }
 
     @Override
     public boolean supports(DomainEvent event) {
@@ -52,53 +58,70 @@ public class OrderProjectionHandler implements ProjectionHandler {
     }
 
     @Override
-    public void handle(DomainEvent event, Connection connection) throws SQLException {
-        switch (event) {
+    public HandleResult handle(DomainEvent event, Connection connection) throws SQLException {
+        return switch (event) {
             case OrderCreated e -> handleOrderCreated(e, connection);
             case ItemAdded e -> handleItemAdded(e, connection);
             case StatusChanged e -> handleStatusChanged(e, connection);
             case OrderCancelled e -> handleOrderCancelled(e, connection);
-        }
+        };
     }
 
-    private void handleOrderCreated(OrderCreated event, Connection connection) throws SQLException {
+    private HandleResult handleOrderCreated(OrderCreated event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPSERT_ORDER)) {
             ps.setString(1, event.orderId());
             ps.setString(2, event.userId());
             ps.setTimestamp(3, Timestamp.from(event.timestamp()));
             ps.setTimestamp(4, Timestamp.from(event.timestamp()));
-            ps.executeUpdate();
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("Order created (idempotent): orderId={}, userId={}", event.orderId(), event.userId());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("Order created: orderId={}, userId={}, result={}", event.orderId(), event.userId(), result);
+        return result;
     }
 
-    private void handleItemAdded(ItemAdded event, Connection connection) throws SQLException {
+    private HandleResult handleItemAdded(ItemAdded event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPDATE_ITEM_ADDED)) {
             ps.setInt(1, event.quantity());
             ps.setBigDecimal(2, event.price().multiply(java.math.BigDecimal.valueOf(event.quantity())));
             ps.setTimestamp(3, Timestamp.from(event.timestamp()));
             ps.setString(4, event.orderId());
-            ps.executeUpdate();
+            ps.setTimestamp(5, Timestamp.from(event.timestamp()));
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("Item added: orderId={}, item={}, qty={}", event.orderId(), event.itemName(), event.quantity());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("Item added: orderId={}, item={}, qty={}, result={}",
+                event.orderId(), event.itemName(), event.quantity(), result);
+        return result;
     }
 
-    private void handleStatusChanged(StatusChanged event, Connection connection) throws SQLException {
+    private HandleResult handleStatusChanged(StatusChanged event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPDATE_STATUS)) {
             ps.setString(1, event.newStatus());
             ps.setTimestamp(2, Timestamp.from(event.timestamp()));
             ps.setString(3, event.orderId());
-            ps.executeUpdate();
+            ps.setTimestamp(4, Timestamp.from(event.timestamp()));
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("Status changed: orderId={}, newStatus={}", event.orderId(), event.newStatus());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("Status changed: orderId={}, newStatus={}, result={}",
+                event.orderId(), event.newStatus(), result);
+        return result;
     }
 
-    private void handleOrderCancelled(OrderCancelled event, Connection connection) throws SQLException {
+    private HandleResult handleOrderCancelled(OrderCancelled event, Connection connection) throws SQLException {
+        int updatedRows;
         try (PreparedStatement ps = connection.prepareStatement(UPDATE_CANCELLED)) {
             ps.setTimestamp(1, Timestamp.from(event.timestamp()));
             ps.setString(2, event.orderId());
-            ps.executeUpdate();
+            ps.setTimestamp(3, Timestamp.from(event.timestamp()));
+            updatedRows = ps.executeUpdate();
         }
-        log.debug("Order cancelled: orderId={}", event.orderId());
+        HandleResult result = updatedRows > 0 ? HandleResult.APPLIED : HandleResult.IGNORED;
+        log.debug("Order cancelled: orderId={}, result={}", event.orderId(), result);
+        return result;
     }
 }

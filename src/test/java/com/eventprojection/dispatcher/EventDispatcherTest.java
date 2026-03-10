@@ -2,6 +2,7 @@ package com.eventprojection.dispatcher;
 
 import com.eventprojection.deserializer.JacksonEventDeserializer;
 import com.eventprojection.event.*;
+import com.eventprojection.handler.HandleResult;
 import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.transaction.TransactionManager;
@@ -27,6 +28,7 @@ class EventDispatcherTest {
 
         assertThat(result.receivedEvents).hasSize(2);
         assertThat(result.receivedEvents).allSatisfy(e -> assertThat(e).isInstanceOf(OrderCreated.class));
+        assertThat(result.offsetStore.lastSavedOffset).isEqualTo(1);
     }
 
     @Test
@@ -83,6 +85,21 @@ class EventDispatcherTest {
         var result = dispatchAndCollect("not valid json");
 
         assertThat(result.receivedEvents).isEmpty();
+        assertThat(result.dispatchResult).isEqualTo(EventDispatcher.DispatchResult.POISON_PILL_SKIPPED);
+        assertThat(result.offsetStore.lastSavedOffset).isEqualTo(1);
+        assertThat(result.offsetStore.saveCalls).isEqualTo(1);
+    }
+
+    @Test
+    void shouldSaveNextOffsetOnSuccessfulDispatch() {
+        var result = dispatchAndCollect("""
+                {"type":"OrderCreated","orderId":"O1","userId":"U1","timestamp":"2024-01-01T00:00:00Z"}
+                """);
+
+        assertThat(result.dispatchResult).isEqualTo(EventDispatcher.DispatchResult.PROCESSED);
+        assertThat(result.offsetStore.lastSavedTopic).isEqualTo("test-topic");
+        assertThat(result.offsetStore.lastSavedPartition).isEqualTo(0);
+        assertThat(result.offsetStore.lastSavedOffset).isEqualTo(1);
     }
 
     private DispatchResult dispatchAndCollect(String json) {
@@ -94,7 +111,7 @@ class EventDispatcherTest {
 
         // Stub TransactionManager: выполняет работу с StubConnection без реальной транзакции
         TransactionManager stubTxManager = new StubTransactionManager();
-        OffsetStore stubOffsetStore = new StubOffsetStore();
+        StubOffsetStore stubOffsetStore = new StubOffsetStore();
 
         EventDispatcher dispatcher = new EventDispatcher(
                 new JacksonEventDeserializer(),
@@ -104,12 +121,17 @@ class EventDispatcherTest {
         );
 
         ConsumerRecord<String, String> record = new ConsumerRecord<>("test-topic", 0, 0, "key", json);
-        dispatcher.dispatch(record);
+        EventDispatcher.DispatchResult dispatchResult = dispatcher.dispatch(record);
 
-        return new DispatchResult(receivedEvents, handlerNames);
+        return new DispatchResult(receivedEvents, handlerNames, dispatchResult, stubOffsetStore);
     }
 
-    record DispatchResult(List<DomainEvent> receivedEvents, List<String> handlerNames) {}
+    record DispatchResult(
+            List<DomainEvent> receivedEvents,
+            List<String> handlerNames,
+            EventDispatcher.DispatchResult dispatchResult,
+            StubOffsetStore offsetStore
+    ) {}
 
     static class RecordingHandler implements ProjectionHandler {
         private final String name;
@@ -125,9 +147,10 @@ class EventDispatcherTest {
         }
 
         @Override
-        public void handle(DomainEvent event, Connection connection) {
+        public HandleResult handle(DomainEvent event, Connection connection) {
             receivedEvents.add(event);
             handlerNames.add(name);
+            return HandleResult.APPLIED;
         }
 
         @Override

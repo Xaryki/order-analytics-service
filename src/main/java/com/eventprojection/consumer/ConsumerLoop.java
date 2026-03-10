@@ -70,6 +70,7 @@ public class ConsumerLoop implements Runnable {
                         } catch (Exception e) {
                             log.error("Failed to process record: topic={}, partition={}, offset={}, error={}",
                                     record.topic(), record.partition(), record.offset(), e.getMessage(), e);
+                            throw new RuntimeException("Stopping consumer loop after processing failure", e);
                         }
                     }
                 }

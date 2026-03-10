@@ -69,8 +69,8 @@ class TransactionManagerTest {
                     VALUES ('TX-1', 'U1', 0, 0.00, 'created', NOW(), NOW())
                     """);
             conn.createStatement().execute("""
-                    INSERT INTO consumer_offsets (topic, partition, offset_val) VALUES ('t', 0, 1)
-                    ON CONFLICT (topic, partition) DO UPDATE SET offset_val = EXCLUDED.offset_val
+                    INSERT INTO consumer_offsets (topic, partition, "offset") VALUES ('t', 0, 1)
+                    ON CONFLICT (topic, partition) DO UPDATE SET "offset" = EXCLUDED."offset"
                     """);
         });
 
@@ -80,7 +80,7 @@ class TransactionManagerTest {
             rs.next();
             assertThat(rs.getInt(1)).isEqualTo(1);
 
-            rs = stmt.executeQuery("SELECT offset_val FROM consumer_offsets WHERE topic = 't' AND partition = 0");
+            rs = stmt.executeQuery("SELECT \"offset\" FROM consumer_offsets WHERE topic = 't' AND partition = 0");
             rs.next();
             assertThat(rs.getLong(1)).isEqualTo(1);
         }
@@ -140,8 +140,8 @@ class TransactionManagerTest {
                     VALUES ('TX-4', 'U1', 2, 100.00, 'paid', NOW(), NOW())
                     """);
             conn.createStatement().execute("""
-                    INSERT INTO consumer_offsets (topic, partition, offset_val) VALUES ('events', 0, 42)
-                    ON CONFLICT (topic, partition) DO UPDATE SET offset_val = EXCLUDED.offset_val
+                    INSERT INTO consumer_offsets (topic, partition, "offset") VALUES ('events', 0, 42)
+                    ON CONFLICT (topic, partition) DO UPDATE SET "offset" = EXCLUDED."offset"
                     """);
         });
 
@@ -150,9 +150,9 @@ class TransactionManagerTest {
             assertThat(rs1.next()).isTrue();
             assertThat(rs1.getString("status")).isEqualTo("paid");
 
-            ResultSet rs2 = stmt.executeQuery("SELECT offset_val FROM consumer_offsets WHERE topic = 'events' AND partition = 0");
+            ResultSet rs2 = stmt.executeQuery("SELECT \"offset\" FROM consumer_offsets WHERE topic = 'events' AND partition = 0");
             assertThat(rs2.next()).isTrue();
-            assertThat(rs2.getLong("offset_val")).isEqualTo(42);
+            assertThat(rs2.getLong("offset")).isEqualTo(42);
         }
     }
 }

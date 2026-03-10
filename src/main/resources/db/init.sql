@@ -22,6 +22,6 @@ CREATE TABLE IF NOT EXISTS user_stats (
 CREATE TABLE IF NOT EXISTS consumer_offsets (
     topic     VARCHAR(255) NOT NULL,
     partition INT          NOT NULL,
-    offset_val BIGINT      NOT NULL,
+    "offset"  BIGINT       NOT NULL,
     PRIMARY KEY (topic, partition)
 );

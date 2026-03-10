@@ -29,6 +29,11 @@ public class EventDispatcher {
     private final TransactionManager transactionManager;
     private final OffsetStore offsetStore;
 
+    public enum DispatchResult {
+        PROCESSED,
+        POISON_PILL_SKIPPED
+    }
+
     public EventDispatcher(EventDeserializer deserializer,
                            List<ProjectionHandler> handlers,
                            TransactionManager transactionManager,
@@ -50,14 +55,15 @@ public class EventDispatcher {
      * При ошибке десериализации запись пропускается (poison pill).
      * При ошибке БД транзакция откатывается, событие будет обработано повторно.
      */
-    public void dispatch(ConsumerRecord<String, String> record) {
+    public DispatchResult dispatch(ConsumerRecord<String, String> record) {
         DomainEvent event;
         try {
             event = deserializer.deserialize(record.value());
         } catch (EventDeserializationException e) {
             log.error("Failed to deserialize event: partition={}, offset={}, error={}",
                     record.partition(), record.offset(), e.getMessage());
-            return;
+            advanceOffsetForPoisonPill(record);
+            return DispatchResult.POISON_PILL_SKIPPED;
         }
 
         log.debug("Dispatching event: type={}, orderId={}, partition={}, offset={}",
@@ -65,9 +71,17 @@ public class EventDispatcher {
 
         try {
             transactionManager.executeInTransaction(connection -> {
+                boolean primaryApplied = false;
                 for (ProjectionHandler handler : handlers) {
-                    if (handler.supports(event)) {
-                        handler.handle(event, connection);
+                    if (!handler.supports(event)) {
+                        continue;
+                    }
+                    if (handler.requiresAppliedPrimaryHandler() && !primaryApplied) {
+                        continue;
+                    }
+                    var result = handler.handle(event, connection);
+                    if (handler.isPrimaryHandler()) {
+                        primaryApplied = result.applied();
                     }
                 }
                 // Сохраняем offset + 1: при seek мы продолжим с СЛЕДУЮЩЕГО события
@@ -87,5 +101,16 @@ public class EventDispatcher {
 
         log.debug("Event processed: type={}, orderId={}, partition={}, offset={}",
                 event.getClass().getSimpleName(), event.orderId(), record.partition(), record.offset());
+        return DispatchResult.PROCESSED;
+    }
+
+    private void advanceOffsetForPoisonPill(ConsumerRecord<String, String> record) {
+        try {
+            transactionManager.executeInTransaction(connection ->
+                    offsetStore.saveOffset(record.topic(), record.partition(), record.offset() + 1, connection)
+            );
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to advance offset for poison pill", e);
+        }
     }
 }

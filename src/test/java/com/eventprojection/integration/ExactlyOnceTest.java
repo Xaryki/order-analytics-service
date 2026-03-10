@@ -6,6 +6,7 @@ import com.eventprojection.dispatcher.EventDispatcher;
 import com.eventprojection.handler.OrderProjectionHandler;
 import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.handler.UserStatsHandler;
+import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.offset.PostgresOffsetStore;
 import com.eventprojection.transaction.TransactionManager;
 import com.zaxxer.hikari.HikariConfig;
@@ -202,7 +203,58 @@ class ExactlyOnceTest {
                     "SELECT COUNT(*) FROM orders_projection WHERE order_id = 'DUP-1'");
             rs.next();
             assertThat(rs.getInt(1)).isEqualTo(1);
+
+            ResultSet rs2 = conn.createStatement().executeQuery(
+                    "SELECT total_orders FROM user_stats WHERE user_id = 'U1'");
+            rs2.next();
+            assertThat(rs2.getInt("total_orders")).isEqualTo(1);
         }
+    }
+
+    @Test
+    void shouldRollbackProjectionIfOffsetSaveFailsBeforeCommit() throws Exception {
+        String topic = "rollback-topic-" + System.nanoTime();
+        String groupId = "rollback-test-" + System.nanoTime();
+
+        try (KafkaProducer<String, String> producer = createProducer()) {
+            producer.send(new ProducerRecord<>(topic, """
+                    {"type":"OrderCreated","orderId":"ROLLBACK-1","userId":"U1","timestamp":"2024-01-01T10:00:00Z"}""".trim())).get();
+            producer.flush();
+        }
+
+        PostgresOffsetStore baseOffsetStore = new PostgresOffsetStore(dataSource);
+        ConsumerLoop failingLoop = startConsumerLoop(groupId, new FailingOnceOffsetStore(baseOffsetStore), topic);
+        Thread failingThread = new Thread(failingLoop, "consumer-failing-offset");
+        failingThread.start();
+        failingThread.join(10_000);
+
+        try (Connection conn = dataSource.getConnection()) {
+            ResultSet rs1 = conn.createStatement().executeQuery(
+                    "SELECT COUNT(*) FROM orders_projection WHERE order_id = 'ROLLBACK-1'");
+            rs1.next();
+            assertThat(rs1.getInt(1)).isEqualTo(0);
+
+            ResultSet rs2 = conn.createStatement().executeQuery(
+                    "SELECT COUNT(*) FROM consumer_offsets WHERE topic = '" + topic + "'");
+            rs2.next();
+            assertThat(rs2.getInt(1)).isEqualTo(0);
+        }
+
+        ConsumerLoop retryLoop = startConsumerLoop(groupId, baseOffsetStore, topic);
+        Thread retryThread = new Thread(retryLoop, "consumer-retry");
+        retryThread.start();
+
+        assertWithRetry(() -> {
+            try (Connection conn = dataSource.getConnection()) {
+                ResultSet rs = conn.createStatement().executeQuery(
+                        "SELECT COUNT(*) FROM orders_projection WHERE order_id = 'ROLLBACK-1'");
+                rs.next();
+                assertThat(rs.getInt(1)).isEqualTo(1);
+            }
+        }, 20, 500);
+
+        retryLoop.shutdown();
+        retryThread.join(5000);
     }
 
     /**
@@ -322,5 +374,28 @@ class ExactlyOnceTest {
     @FunctionalInterface
     interface ThrowingRunnable {
         void run() throws Exception;
+    }
+
+    static class FailingOnceOffsetStore implements OffsetStore {
+        private final OffsetStore delegate;
+        private boolean failed;
+
+        FailingOnceOffsetStore(OffsetStore delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public long getOffset(String topic, int partition) {
+            return delegate.getOffset(topic, partition);
+        }
+
+        @Override
+        public void saveOffset(String topic, int partition, long offset, Connection connection) throws java.sql.SQLException {
+            if (!failed) {
+                failed = true;
+                throw new java.sql.SQLException("Simulated crash before commit");
+            }
+            delegate.saveOffset(topic, partition, offset, connection);
+        }
     }
 }

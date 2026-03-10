@@ -20,15 +20,15 @@ public class PostgresOffsetStore implements OffsetStore {
     private static final Logger log = LoggerFactory.getLogger(PostgresOffsetStore.class);
 
     private static final String SELECT_OFFSET = """
-            SELECT offset_val FROM consumer_offsets
+            SELECT "offset" FROM consumer_offsets
             WHERE topic = ? AND partition = ?
             """;
 
     private static final String UPSERT_OFFSET = """
-            INSERT INTO consumer_offsets (topic, partition, offset_val)
+            INSERT INTO consumer_offsets (topic, partition, "offset")
             VALUES (?, ?, ?)
             ON CONFLICT (topic, partition)
-            DO UPDATE SET offset_val = EXCLUDED.offset_val
+            DO UPDATE SET "offset" = EXCLUDED."offset"
             """;
 
     private final DataSource dataSource;
@@ -45,7 +45,7 @@ public class PostgresOffsetStore implements OffsetStore {
             ps.setInt(2, partition);
             ResultSet rs = ps.executeQuery();
             if (rs.next()) {
-                long offset = rs.getLong("offset_val");
+                long offset = rs.getLong("offset");
                 log.debug("Read stored offset: topic={}, partition={}, offset={}", topic, partition, offset);
                 return offset;
             }

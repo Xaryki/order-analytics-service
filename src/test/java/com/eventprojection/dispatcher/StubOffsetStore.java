@@ -10,6 +10,11 @@ import java.sql.SQLException;
  */
 class StubOffsetStore implements OffsetStore {
 
+    long lastSavedOffset = -1;
+    String lastSavedTopic;
+    int lastSavedPartition = -1;
+    int saveCalls = 0;
+
     @Override
     public long getOffset(String topic, int partition) {
         return -1;
@@ -17,6 +22,9 @@ class StubOffsetStore implements OffsetStore {
 
     @Override
     public void saveOffset(String topic, int partition, long offset, Connection connection) throws SQLException {
-        // no-op
+        lastSavedTopic = topic;
+        lastSavedPartition = partition;
+        lastSavedOffset = offset;
+        saveCalls++;
     }
 }

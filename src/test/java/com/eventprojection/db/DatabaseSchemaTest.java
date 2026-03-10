@@ -49,7 +49,7 @@ class DatabaseSchemaTest {
             // Verify consumer_offsets table
             rs = conn.getMetaData().getColumns(null, null, "consumer_offsets", null);
             assertThat(collectColumnNames(rs)).containsExactlyInAnyOrder(
-                    "topic", "partition", "offset_val"
+                    "topic", "partition", "offset"
             );
         }
     }
@@ -129,15 +129,15 @@ class DatabaseSchemaTest {
             stmt.execute(sql);
 
             stmt.execute("""
-                    INSERT INTO consumer_offsets (topic, partition, offset_val)
+                    INSERT INTO consumer_offsets (topic, partition, "offset")
                     VALUES ('domain-events', 0, 42)
-                    ON CONFLICT (topic, partition) DO UPDATE SET offset_val = EXCLUDED.offset_val
+                    ON CONFLICT (topic, partition) DO UPDATE SET "offset" = EXCLUDED."offset"
                     """);
 
             ResultSet rs = stmt.executeQuery(
-                    "SELECT offset_val FROM consumer_offsets WHERE topic = 'domain-events' AND partition = 0");
+                    "SELECT \"offset\" FROM consumer_offsets WHERE topic = 'domain-events' AND partition = 0");
             assertThat(rs.next()).isTrue();
-            assertThat(rs.getLong("offset_val")).isEqualTo(42);
+            assertThat(rs.getLong("offset")).isEqualTo(42);
         }
     }
 
