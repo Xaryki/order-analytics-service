@@ -17,7 +17,11 @@ public record AppConfig(
         int cbSlidingWindowSize,
         int cbMinimumNumberOfCalls,
         long cbWaitDurationInOpenStateMs,
-        int cbPermittedCallsInHalfOpenState
+        int cbPermittedCallsInHalfOpenState,
+        long degradationBatchLagThreshold,
+        long degradationPriorityDropLagThreshold,
+        long degradationSamplingLagThreshold,
+        int degradationSamplingFactor
 ) {
 
     public static AppConfig fromEnv() {
@@ -38,7 +42,11 @@ public record AppConfig(
                 Integer.parseInt(env("CB_SLIDING_WINDOW_SIZE", "10")),
                 Integer.parseInt(env("CB_MINIMUM_CALLS", "5")),
                 Long.parseLong(env("CB_WAIT_DURATION_OPEN_MS", "5000")),
-                Integer.parseInt(env("CB_HALF_OPEN_CALLS", "2"))
+                Integer.parseInt(env("CB_HALF_OPEN_CALLS", "2")),
+                Long.parseLong(env("DEGRADATION_BATCH_LAG", "1000")),
+                Long.parseLong(env("DEGRADATION_PRIORITY_DROP_LAG", "5000")),
+                Long.parseLong(env("DEGRADATION_SAMPLING_LAG", "20000")),
+                Integer.parseInt(env("DEGRADATION_SAMPLING_FACTOR", "5"))
         );
     }
 

@@ -5,6 +5,7 @@ import com.eventprojection.consumer.ConsumerFactory;
 import com.eventprojection.consumer.ConsumerLoop;
 import com.eventprojection.db.DataSourceFactory;
 import com.eventprojection.db.DatabaseInitializer;
+import com.eventprojection.degradation.DegradationController;
 import com.eventprojection.deserializer.JacksonEventDeserializer;
 import com.eventprojection.dispatcher.EventDispatcher;
 import com.eventprojection.handler.OrderProjectionHandler;
@@ -62,10 +63,20 @@ public class App {
                 config.cbPermittedCallsInHalfOpenState()
         );
 
-        // ЛР 6: метрики Prometheus + биндинги к pool и circuit breaker
         AppMetrics metrics = new AppMetrics();
         metrics.bindDataSource(dataSource);
         metrics.bindCircuitBreaker(circuitBreaker);
+
+        // ЛР 7: контроллер деградации с порогами из конфига
+        DegradationController degradationController = new DegradationController(
+                metrics::consumerLag,
+                dataSource,
+                config.degradationBatchLagThreshold(),
+                config.degradationPriorityDropLagThreshold(),
+                config.degradationSamplingLagThreshold(),
+                config.degradationSamplingFactor()
+        );
+        metrics.bindDegradationController(degradationController);
 
         List<ProjectionHandler> handlers = List.of(
                 new OrderProjectionHandler(),
@@ -79,7 +90,8 @@ public class App {
                 offsetStore,
                 retryPolicy,
                 circuitBreaker,
-                metrics
+                metrics,
+                degradationController
         );
 
         KafkaConsumer<String, String> consumer = ConsumerFactory.create(config);
@@ -92,9 +104,13 @@ public class App {
 
         log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, " +
                         "exactly-once: enabled, retry={}x backoff={}ms, CB failureRate={}%, " +
-                        "metrics: /metrics, health: /health",
+                        "degradation thresholds: batch={} prio={} sampling={} factor={}",
                 config.kafkaTopic(), config.httpPort(),
-                config.retryMaxAttempts(), config.retryInitialDelayMs(), config.cbFailureRateThreshold());
+                config.retryMaxAttempts(), config.retryInitialDelayMs(), config.cbFailureRateThreshold(),
+                config.degradationBatchLagThreshold(),
+                config.degradationPriorityDropLagThreshold(),
+                config.degradationSamplingLagThreshold(),
+                config.degradationSamplingFactor());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Shutting down...");

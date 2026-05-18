@@ -1,5 +1,6 @@
 package com.eventprojection.metrics;
 
+import com.eventprojection.degradation.DegradationController;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.Counter;
@@ -26,6 +27,7 @@ public class AppMetrics {
     private final Counter eventsProcessed;
     private final Counter eventsFailed;
     private final Counter eventsPoisonPill;
+    private final Counter eventsDropped;
     private final Timer projectionLatency;
     private final Timer httpRequests;
     private final AtomicLong consumerLag = new AtomicLong(0);
@@ -44,6 +46,9 @@ public class AppMetrics {
                 .register(registry);
         this.eventsPoisonPill = Counter.builder("events.poison_pill")
                 .description("Количество пропущенных битых событий (poison pill)")
+                .register(registry);
+        this.eventsDropped = Counter.builder("events.dropped")
+                .description("Количество событий, пропущенных режимом деградации")
                 .register(registry);
         this.projectionLatency = Timer.builder("projection.latency")
                 .description("Время обработки одного события dispatcher'ом")
@@ -80,6 +85,15 @@ public class AppMetrics {
                 .register(registry);
     }
 
+    public void bindDegradationController(DegradationController controller) {
+        Gauge.builder("degradation.mode", controller, c -> c.currentMode().ordinal())
+                .description("Текущий режим деградации: 0=NORMAL, 1=BATCH, 2=PRIORITY_DROP, 3=SAMPLING")
+                .register(registry);
+        Gauge.builder("degradation.mode_changes", controller, DegradationController::modeChanges)
+                .description("Накопленное число переключений режима")
+                .register(registry);
+    }
+
     public Counter eventsConsumed() {
         return eventsConsumed;
     }
@@ -94,6 +108,10 @@ public class AppMetrics {
 
     public Counter eventsPoisonPill() {
         return eventsPoisonPill;
+    }
+
+    public Counter eventsDropped() {
+        return eventsDropped;
     }
 
     public Timer projectionLatency() {

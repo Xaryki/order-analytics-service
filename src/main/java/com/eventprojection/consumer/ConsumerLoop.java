@@ -1,5 +1,7 @@
 package com.eventprojection.consumer;
 
+import com.eventprojection.degradation.DegradationController;
+import com.eventprojection.degradation.DegradationMode;
 import com.eventprojection.dispatcher.EventDispatcher;
 import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.offset.OffsetStore;
@@ -27,34 +29,39 @@ import java.util.concurrent.Future;
 /**
  * Главный цикл потребления событий из Kafka.
  * <p>
- * ЛР 3: exactly-once — подписка с {@link OffsetSeekingRebalanceListener},
- * offset сохраняется в БД внутри транзакции.<br>
- * ЛР 4: pause/resume по состоянию circuit breaker'а, seek на failed offset.<br>
- * ЛР 5: virtual thread per partition.<br>
- * ЛР 6: метрики events.consumed и consumer.lag (обновляется раз в 5 секунд
- * в потоке consumer'а, чтобы не нарушать однопоточность KafkaConsumer).
+ * ЛР 3 — exactly-once, ЛР 4 — pause/resume по CB, ЛР 5 — virtual thread per partition,
+ * ЛР 6 — метрики events.consumed + consumer.lag.<br>
+ * ЛР 7 — деградация: при росте lag/нехватке пула DegradationController переключает
+ * режим обработки:
+ * <ul>
+ *   <li>BATCH — partition обрабатывается через {@link EventDispatcher#dispatchBatch};</li>
+ *   <li>PRIORITY_DROP / SAMPLING — диспатчер сам решает, какие события дропать.</li>
+ * </ul>
  */
 public class ConsumerLoop implements Runnable {
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerLoop.class);
     private static final long LAG_UPDATE_INTERVAL_MS = 5_000;
+    private static final long DEGRADATION_EVAL_INTERVAL_MS = 2_000;
 
     private final KafkaConsumer<String, String> consumer;
     private final EventDispatcher dispatcher;
     private final OffsetStore offsetStore;
     private final CircuitBreaker circuitBreaker;
     private final AppMetrics metrics;
+    private final DegradationController degradationController;
     private final String topic;
     private volatile boolean running = true;
     private boolean paused = false;
     private long lastLagUpdateMs = 0;
+    private long lastDegradationEvalMs = 0;
 
     public ConsumerLoop(KafkaConsumer<String, String> consumer,
                         EventDispatcher dispatcher,
                         OffsetStore offsetStore,
                         String topic) {
         this(consumer, dispatcher, offsetStore, dispatcher.circuitBreaker(),
-                dispatcher.metrics(), topic);
+                dispatcher.metrics(), dispatcher.degradationController(), topic);
     }
 
     public ConsumerLoop(KafkaConsumer<String, String> consumer,
@@ -63,11 +70,23 @@ public class ConsumerLoop implements Runnable {
                         CircuitBreaker circuitBreaker,
                         AppMetrics metrics,
                         String topic) {
+        this(consumer, dispatcher, offsetStore, circuitBreaker, metrics,
+                dispatcher.degradationController(), topic);
+    }
+
+    public ConsumerLoop(KafkaConsumer<String, String> consumer,
+                        EventDispatcher dispatcher,
+                        OffsetStore offsetStore,
+                        CircuitBreaker circuitBreaker,
+                        AppMetrics metrics,
+                        DegradationController degradationController,
+                        String topic) {
         this.consumer = consumer;
         this.dispatcher = dispatcher;
         this.offsetStore = offsetStore;
         this.circuitBreaker = circuitBreaker;
         this.metrics = metrics;
+        this.degradationController = degradationController;
         this.topic = topic;
     }
 
@@ -85,6 +104,7 @@ public class ConsumerLoop implements Runnable {
 
                 ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(500));
                 maybeUpdateConsumerLag();
+                maybeEvaluateDegradation();
 
                 if (records.isEmpty()) {
                     continue;
@@ -113,13 +133,14 @@ public class ConsumerLoop implements Runnable {
     private void processBatch(ConsumerRecords<String, String> records) {
         Map<TopicPartition, List<ConsumerRecord<String, String>>> byPartition = groupByPartition(records);
         List<PartitionResult> results = new ArrayList<>(byPartition.size());
+        DegradationMode mode = currentMode();
 
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Future<PartitionResult>> futures = new ArrayList<>(byPartition.size());
             for (var entry : byPartition.entrySet()) {
                 TopicPartition tp = entry.getKey();
                 List<ConsumerRecord<String, String>> partitionRecords = entry.getValue();
-                futures.add(executor.submit(() -> processPartition(tp, partitionRecords)));
+                futures.add(executor.submit(() -> processPartition(tp, partitionRecords, mode)));
             }
             for (Future<PartitionResult> future : futures) {
                 try {
@@ -145,7 +166,16 @@ public class ConsumerLoop implements Runnable {
     }
 
     private PartitionResult processPartition(TopicPartition partition,
-                                              List<ConsumerRecord<String, String>> records) {
+                                              List<ConsumerRecord<String, String>> records,
+                                              DegradationMode mode) {
+        if (mode == DegradationMode.BATCH && records.size() > 1) {
+            return processPartitionAsBatch(partition, records);
+        }
+        return processPartitionPerRecord(partition, records);
+    }
+
+    private PartitionResult processPartitionPerRecord(TopicPartition partition,
+                                                      List<ConsumerRecord<String, String>> records) {
         for (ConsumerRecord<String, String> record : records) {
             try {
                 dispatcher.dispatch(record);
@@ -161,6 +191,23 @@ public class ConsumerLoop implements Runnable {
             }
         }
         return PartitionResult.success(partition);
+    }
+
+    private PartitionResult processPartitionAsBatch(TopicPartition partition,
+                                                    List<ConsumerRecord<String, String>> records) {
+        try {
+            dispatcher.dispatchBatch(records);
+            return PartitionResult.success(partition);
+        } catch (CallNotPermittedException | SQLException e) {
+            log.warn("Failed to process batch (will retry from first offset): " +
+                            "partition={}, firstOffset={}, size={}, error={}",
+                    partition, records.get(0).offset(), records.size(), e.getMessage());
+            return PartitionResult.failed(partition, records.get(0));
+        } catch (Exception e) {
+            log.error("Unexpected error processing batch: partition={}, size={}",
+                    partition, records.size(), e);
+            throw new RuntimeException("Partition " + partition + " batch failed unexpectedly", e);
+        }
     }
 
     private void rewindToFailedRecord(ConsumerRecord<String, String> record) {
@@ -190,11 +237,6 @@ public class ConsumerLoop implements Runnable {
         }
     }
 
-    /**
-     * Раз в {@link #LAG_UPDATE_INTERVAL_MS} миллисекунд считаем суммарный lag
-     * по всем назначенным партициям. Выполняется в потоке consumer'а, чтобы
-     * не нарушать его однопоточность.
-     */
     private void maybeUpdateConsumerLag() {
         long now = System.currentTimeMillis();
         if (now - lastLagUpdateMs < LAG_UPDATE_INTERVAL_MS) {
@@ -219,6 +261,26 @@ public class ConsumerLoop implements Runnable {
         } catch (Exception e) {
             log.debug("Failed to compute consumer lag: {}", e.getMessage());
         }
+    }
+
+    private void maybeEvaluateDegradation() {
+        if (degradationController == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastDegradationEvalMs < DEGRADATION_EVAL_INTERVAL_MS) {
+            return;
+        }
+        lastDegradationEvalMs = now;
+        try {
+            degradationController.evaluate();
+        } catch (Exception e) {
+            log.debug("Degradation evaluation failed: {}", e.getMessage());
+        }
+    }
+
+    private DegradationMode currentMode() {
+        return degradationController == null ? DegradationMode.NORMAL : degradationController.currentMode();
     }
 
     private Map<TopicPartition, List<ConsumerRecord<String, String>>> groupByPartition(
