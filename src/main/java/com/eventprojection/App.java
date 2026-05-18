@@ -12,6 +12,7 @@ import com.eventprojection.handler.OrderProjectionHandler;
 import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.handler.UserStatsHandler;
 import com.eventprojection.http.HttpApiServer;
+import com.eventprojection.lifecycle.GracefulShutdown;
 import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.offset.PostgresOffsetStore;
@@ -112,18 +113,10 @@ public class App {
                 config.degradationSamplingLagThreshold(),
                 config.degradationSamplingFactor());
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            log.info("Shutting down...");
-            httpServer.stop(5);
-            consumerLoop.shutdown();
-            try {
-                consumerThread.join(10_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            dataSource.close();
-            log.info("Shutdown complete");
-        }));
+        // ЛР 8: координированный graceful shutdown
+        GracefulShutdown shutdown = new GracefulShutdown(
+                consumerLoop, consumerThread, httpServer, dataSource);
+        Runtime.getRuntime().addShutdownHook(new Thread(shutdown::shutdown, "shutdown-hook"));
 
         try {
             consumerThread.join();
