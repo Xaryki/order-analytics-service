@@ -8,7 +8,16 @@ public record AppConfig(
         String dbUser,
         String dbPassword,
         int dbPoolSize,
-        int httpPort
+        int httpPort,
+        int retryMaxAttempts,
+        long retryInitialDelayMs,
+        double retryMultiplier,
+        long retryMaxDelayMs,
+        float cbFailureRateThreshold,
+        int cbSlidingWindowSize,
+        int cbMinimumNumberOfCalls,
+        long cbWaitDurationInOpenStateMs,
+        int cbPermittedCallsInHalfOpenState
 ) {
 
     public static AppConfig fromEnv() {
@@ -20,7 +29,16 @@ public record AppConfig(
                 env("DB_USER", "postgres"),
                 env("DB_PASSWORD", "postgres"),
                 Integer.parseInt(env("DB_POOL_SIZE", "10")),
-                Integer.parseInt(env("HTTP_PORT", "8080"))
+                Integer.parseInt(env("HTTP_PORT", "8080")),
+                Integer.parseInt(env("RETRY_MAX_ATTEMPTS", "3")),
+                Long.parseLong(env("RETRY_INITIAL_DELAY_MS", "200")),
+                Double.parseDouble(env("RETRY_MULTIPLIER", "2.0")),
+                Long.parseLong(env("RETRY_MAX_DELAY_MS", "5000")),
+                Float.parseFloat(env("CB_FAILURE_RATE_THRESHOLD", "50")),
+                Integer.parseInt(env("CB_SLIDING_WINDOW_SIZE", "10")),
+                Integer.parseInt(env("CB_MINIMUM_CALLS", "5")),
+                Long.parseLong(env("CB_WAIT_DURATION_OPEN_MS", "5000")),
+                Integer.parseInt(env("CB_HALF_OPEN_CALLS", "2"))
         );
     }
 

@@ -12,12 +12,16 @@ import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.handler.UserStatsHandler;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.offset.PostgresOffsetStore;
+import com.eventprojection.resilience.CircuitBreakerFactory;
+import com.eventprojection.resilience.RetryPolicy;
 import com.eventprojection.transaction.TransactionManager;
 import com.zaxxer.hikari.HikariDataSource;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.List;
 
 public class App {
@@ -37,9 +41,24 @@ public class App {
         DatabaseInitializer dbInit = new DatabaseInitializer(dataSource);
         dbInit.initialize();
 
-        // ЛР 3: OffsetStore и TransactionManager для exactly-once
         OffsetStore offsetStore = new PostgresOffsetStore(dataSource);
         TransactionManager transactionManager = new TransactionManager(dataSource);
+
+        // ЛР 4: retry + circuit breaker для защиты от сбоев БД
+        RetryPolicy retryPolicy = new RetryPolicy(
+                config.retryMaxAttempts(),
+                config.retryInitialDelayMs(),
+                config.retryMultiplier(),
+                config.retryMaxDelayMs()
+        );
+        CircuitBreaker circuitBreaker = CircuitBreakerFactory.create(
+                "db",
+                config.cbFailureRateThreshold(),
+                config.cbSlidingWindowSize(),
+                config.cbMinimumNumberOfCalls(),
+                Duration.ofMillis(config.cbWaitDurationInOpenStateMs()),
+                config.cbPermittedCallsInHalfOpenState()
+        );
 
         List<ProjectionHandler> handlers = List.of(
                 new OrderProjectionHandler(),
@@ -50,7 +69,9 @@ public class App {
                 new JacksonEventDeserializer(),
                 handlers,
                 transactionManager,
-                offsetStore
+                offsetStore,
+                retryPolicy,
+                circuitBreaker
         );
 
         KafkaConsumer<String, String> consumer = ConsumerFactory.create(config);
@@ -58,8 +79,10 @@ public class App {
         Thread consumerThread = new Thread(consumerLoop, "consumer-loop");
         consumerThread.start();
 
-        log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, exactly-once: enabled",
-                config.kafkaTopic(), config.httpPort());
+        log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, exactly-once: enabled, " +
+                        "retry={}x backoff={}ms, CB failureRate={}%",
+                config.kafkaTopic(), config.httpPort(),
+                config.retryMaxAttempts(), config.retryInitialDelayMs(), config.cbFailureRateThreshold());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Shutting down...");

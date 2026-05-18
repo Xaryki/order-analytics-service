@@ -223,9 +223,14 @@ class ExactlyOnceTest {
         }
 
         PostgresOffsetStore baseOffsetStore = new PostgresOffsetStore(dataSource);
-        ConsumerLoop failingLoop = startConsumerLoop(groupId, new FailingOnceOffsetStore(baseOffsetStore), topic);
+        ConsumerLoop failingLoop = startConsumerLoop(groupId, new AlwaysFailingOffsetStore(baseOffsetStore), topic);
         Thread failingThread = new Thread(failingLoop, "consumer-failing-offset");
         failingThread.start();
+
+        // Дадим loop'у попытаться обработать запись и откатить транзакцию.
+        // С always-failing offset store loop бесконечно ретраит — останавливаем явно.
+        Thread.sleep(2000);
+        failingLoop.shutdown();
         failingThread.join(10_000);
 
         try (Connection conn = dataSource.getConnection()) {
@@ -320,7 +325,7 @@ class ExactlyOnceTest {
         thread.join(5000);
     }
 
-    private ConsumerLoop startConsumerLoop(String groupId, PostgresOffsetStore offsetStore, String topic) {
+    private ConsumerLoop startConsumerLoop(String groupId, OffsetStore offsetStore, String topic) {
         List<ProjectionHandler> handlers = List.of(
                 new OrderProjectionHandler(),
                 new UserStatsHandler()
@@ -376,11 +381,15 @@ class ExactlyOnceTest {
         void run() throws Exception;
     }
 
-    static class FailingOnceOffsetStore implements OffsetStore {
+    /**
+     * Offset store, который всегда падает при сохранении offset'а.
+     * Использован для проверки атомарности: transaction откатится, и ни
+     * projection, ни offset не должны попасть в БД.
+     */
+    static class AlwaysFailingOffsetStore implements OffsetStore {
         private final OffsetStore delegate;
-        private boolean failed;
 
-        FailingOnceOffsetStore(OffsetStore delegate) {
+        AlwaysFailingOffsetStore(OffsetStore delegate) {
             this.delegate = delegate;
         }
 
@@ -391,11 +400,7 @@ class ExactlyOnceTest {
 
         @Override
         public void saveOffset(String topic, int partition, long offset, Connection connection) throws java.sql.SQLException {
-            if (!failed) {
-                failed = true;
-                throw new java.sql.SQLException("Simulated crash before commit");
-            }
-            delegate.saveOffset(topic, partition, offset, connection);
+            throw new java.sql.SQLException("Simulated DB error before commit");
         }
     }
 }

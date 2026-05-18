@@ -19,7 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class EventDispatcherTest {
 
     @Test
-    void shouldRouteOrderCreatedToAllSupportingHandlers() {
+    void shouldRouteOrderCreatedToAllSupportingHandlers() throws Exception {
         String json = """
                 {"type":"OrderCreated","orderId":"O1","userId":"U1","timestamp":"2024-01-01T00:00:00Z"}
                 """;
@@ -32,7 +32,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldRouteItemAddedOnlyToOrderHandler() {
+    void shouldRouteItemAddedOnlyToOrderHandler() throws Exception {
         String json = """
                 {"type":"ItemAdded","orderId":"O1","itemName":"Laptop","price":"100","quantity":1,"timestamp":"2024-01-01T00:00:00Z"}
                 """;
@@ -45,7 +45,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldRouteStatusChangedDeliveredToBothHandlers() {
+    void shouldRouteStatusChangedDeliveredToBothHandlers() throws Exception {
         String json = """
                 {"type":"StatusChanged","orderId":"O1","newStatus":"delivered","timestamp":"2024-01-01T00:00:00Z"}
                 """;
@@ -57,7 +57,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldRouteStatusChangedPaidOnlyToOrderHandler() {
+    void shouldRouteStatusChangedPaidOnlyToOrderHandler() throws Exception {
         String json = """
                 {"type":"StatusChanged","orderId":"O1","newStatus":"paid","timestamp":"2024-01-01T00:00:00Z"}
                 """;
@@ -69,7 +69,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldRouteOrderCancelledToBothHandlers() {
+    void shouldRouteOrderCancelledToBothHandlers() throws Exception {
         String json = """
                 {"type":"OrderCancelled","orderId":"O1","reason":"Changed mind","timestamp":"2024-01-01T00:00:00Z"}
                 """;
@@ -81,7 +81,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldSkipInvalidJsonWithoutThrowing() {
+    void shouldSkipInvalidJsonWithoutThrowing() throws Exception {
         var result = dispatchAndCollect("not valid json");
 
         assertThat(result.receivedEvents).isEmpty();
@@ -91,7 +91,7 @@ class EventDispatcherTest {
     }
 
     @Test
-    void shouldSaveNextOffsetOnSuccessfulDispatch() {
+    void shouldSaveNextOffsetOnSuccessfulDispatch() throws Exception {
         var result = dispatchAndCollect("""
                 {"type":"OrderCreated","orderId":"O1","userId":"U1","timestamp":"2024-01-01T00:00:00Z"}
                 """);
@@ -102,7 +102,7 @@ class EventDispatcherTest {
         assertThat(result.offsetStore.lastSavedOffset).isEqualTo(1);
     }
 
-    private DispatchResult dispatchAndCollect(String json) {
+    private DispatchResult dispatchAndCollect(String json) throws Exception {
         List<DomainEvent> receivedEvents = new ArrayList<>();
         List<String> handlerNames = new ArrayList<>();
 
