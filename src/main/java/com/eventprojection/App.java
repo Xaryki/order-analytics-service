@@ -11,6 +11,7 @@ import com.eventprojection.handler.OrderProjectionHandler;
 import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.handler.UserStatsHandler;
 import com.eventprojection.http.HttpApiServer;
+import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.offset.PostgresOffsetStore;
 import com.eventprojection.resilience.CircuitBreakerFactory;
@@ -61,6 +62,11 @@ public class App {
                 config.cbPermittedCallsInHalfOpenState()
         );
 
+        // ЛР 6: метрики Prometheus + биндинги к pool и circuit breaker
+        AppMetrics metrics = new AppMetrics();
+        metrics.bindDataSource(dataSource);
+        metrics.bindCircuitBreaker(circuitBreaker);
+
         List<ProjectionHandler> handlers = List.of(
                 new OrderProjectionHandler(),
                 new UserStatsHandler()
@@ -72,7 +78,8 @@ public class App {
                 transactionManager,
                 offsetStore,
                 retryPolicy,
-                circuitBreaker
+                circuitBreaker,
+                metrics
         );
 
         KafkaConsumer<String, String> consumer = ConsumerFactory.create(config);
@@ -80,12 +87,12 @@ public class App {
         Thread consumerThread = new Thread(consumerLoop, "consumer-loop");
         consumerThread.start();
 
-        // ЛР 5: HTTP read-only API (virtual thread per request)
-        HttpApiServer httpServer = new HttpApiServer(config.httpPort(), dataSource);
+        HttpApiServer httpServer = new HttpApiServer(config.httpPort(), dataSource, metrics);
         httpServer.start();
 
         log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, " +
-                        "exactly-once: enabled, retry={}x backoff={}ms, CB failureRate={}%",
+                        "exactly-once: enabled, retry={}x backoff={}ms, CB failureRate={}%, " +
+                        "metrics: /metrics, health: /health",
                 config.kafkaTopic(), config.httpPort(),
                 config.retryMaxAttempts(), config.retryInitialDelayMs(), config.cbFailureRateThreshold());
 

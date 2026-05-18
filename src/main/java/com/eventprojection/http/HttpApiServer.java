@@ -1,7 +1,9 @@
 package com.eventprojection.http;
 
+import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.query.OrderQueryService;
 import com.eventprojection.query.UserStatsQueryService;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,16 +16,15 @@ import java.util.concurrent.Executors;
 
 /**
  * HTTP API сервер на встроенном {@code com.sun.net.httpserver.HttpServer}.
- * <p>
- * Каждый запрос обрабатывается в своём <b>virtual thread</b>, поэтому
- * блокирующие JDBC-запросы внутри handler'ов не съедают платформенные потоки.
+ * Virtual thread per request.
  * <p>
  * Маршруты:
  * <ul>
- *   <li>{@code GET /orders} — список заказов (фильтры: {@code status}, {@code user}, {@code limit})</li>
+ *   <li>{@code GET /orders} — список заказов (фильтры status, user, limit)</li>
  *   <li>{@code GET /orders/{id}} — детали одного заказа</li>
  *   <li>{@code GET /users/{id}/stats} — статистика пользователя</li>
- *   <li>{@code GET /health} — статус сервиса</li>
+ *   <li>{@code GET /health} — статус сервиса (DB up, pool, consumer lag)</li>
+ *   <li>{@code GET /metrics} — экспорт метрик в формате Prometheus</li>
  * </ul>
  */
 public class HttpApiServer {
@@ -33,20 +34,39 @@ public class HttpApiServer {
     private final HttpServer server;
     private final ExecutorService executor;
 
+    public HttpApiServer(int port, DataSource dataSource, AppMetrics metrics) throws IOException {
+        this(port,
+                new OrderQueryService(dataSource),
+                new UserStatsQueryService(dataSource),
+                dataSource,
+                metrics);
+    }
+
+    /**
+     * Convenience-конструктор для тестов уровня ЛР 5 (без явных метрик).
+     */
     public HttpApiServer(int port, DataSource dataSource) throws IOException {
-        this(port, new OrderQueryService(dataSource), new UserStatsQueryService(dataSource), dataSource);
+        this(port, dataSource, new AppMetrics());
     }
 
     public HttpApiServer(int port,
                          OrderQueryService orderQueryService,
                          UserStatsQueryService userStatsQueryService,
-                         DataSource dataSource) throws IOException {
+                         DataSource dataSource,
+                         AppMetrics metrics) throws IOException {
         this.server = HttpServer.create(new InetSocketAddress(port), 0);
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         server.setExecutor(executor);
-        server.createContext("/orders", new OrdersApiHandler(orderQueryService));
-        server.createContext("/users", new UsersApiHandler(userStatsQueryService));
-        server.createContext("/health", new HealthHandler(dataSource));
+
+        server.createContext("/orders", metered(new OrdersApiHandler(orderQueryService), metrics));
+        server.createContext("/users", metered(new UsersApiHandler(userStatsQueryService), metrics));
+        server.createContext("/health", metered(new HealthHandler(dataSource, metrics), metrics));
+        // /metrics не оборачиваем в MeteredHandler — иначе self-измерение портит latency
+        server.createContext("/metrics", new MetricsHandler(metrics));
+    }
+
+    private static HttpHandler metered(HttpHandler delegate, AppMetrics metrics) {
+        return new MeteredHandler(delegate, metrics);
     }
 
     public void start() {
@@ -54,9 +74,6 @@ public class HttpApiServer {
         log.info("HTTP API server started on port {}", port());
     }
 
-    /**
-     * Останавливает сервер с указанным таймаутом ожидания текущих запросов.
-     */
     public void stop(int gracefulSeconds) {
         log.info("HTTP API server stopping (graceful timeout {}s)...", gracefulSeconds);
         server.stop(gracefulSeconds);

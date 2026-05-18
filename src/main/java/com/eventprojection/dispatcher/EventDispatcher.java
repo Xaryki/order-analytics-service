@@ -4,15 +4,18 @@ import com.eventprojection.deserializer.EventDeserializationException;
 import com.eventprojection.deserializer.EventDeserializer;
 import com.eventprojection.event.DomainEvent;
 import com.eventprojection.handler.ProjectionHandler;
+import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.resilience.CircuitBreakerFactory;
 import com.eventprojection.resilience.RetryPolicy;
 import com.eventprojection.transaction.TransactionManager;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.micrometer.core.instrument.Timer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 import java.sql.SQLException;
 import java.util.List;
@@ -20,13 +23,10 @@ import java.util.List;
 /**
  * Диспетчер событий: десериализация, маршрутизация по handler'ам, транзакционная запись.
  * <p>
- * ЛР 3 — транзакционная exactly-once обработка: каждое событие пишется в БД и
- * фиксирует offset в одной SQL-транзакции.
- * <p>
- * ЛР 4 — устойчивость к сбоям БД: транзакция оборачивается в retry с
- * exponential backoff и circuit breaker. При исчерпании retry SQLException
- * пробрасывается наверх (consumer.loop останавливает обработку до восстановления).
- * При открытом CB бросается {@link CallNotPermittedException} без обращения к БД.
+ * ЛР 3 — exactly-once: handler'ы и offset пишутся в одной SQL-транзакции.<br>
+ * ЛР 4 — устойчивость к сбоям БД: retry + circuit breaker.<br>
+ * ЛР 6 — метрики (events.processed/failed/poison_pill, projection.latency) +
+ * MDC для structured logging (partition, offset, eventType, orderId).
  */
 public class EventDispatcher {
 
@@ -38,6 +38,7 @@ public class EventDispatcher {
     private final OffsetStore offsetStore;
     private final RetryPolicy retryPolicy;
     private final CircuitBreaker circuitBreaker;
+    private final AppMetrics metrics;
 
     public enum DispatchResult {
         PROCESSED,
@@ -49,57 +50,87 @@ public class EventDispatcher {
                            TransactionManager transactionManager,
                            OffsetStore offsetStore,
                            RetryPolicy retryPolicy,
-                           CircuitBreaker circuitBreaker) {
+                           CircuitBreaker circuitBreaker,
+                           AppMetrics metrics) {
         this.deserializer = deserializer;
         this.handlers = handlers;
         this.transactionManager = transactionManager;
         this.offsetStore = offsetStore;
         this.retryPolicy = retryPolicy;
         this.circuitBreaker = circuitBreaker;
+        this.metrics = metrics;
+    }
+
+    public EventDispatcher(EventDeserializer deserializer,
+                           List<ProjectionHandler> handlers,
+                           TransactionManager transactionManager,
+                           OffsetStore offsetStore,
+                           RetryPolicy retryPolicy,
+                           CircuitBreaker circuitBreaker) {
+        this(deserializer, handlers, transactionManager, offsetStore,
+                retryPolicy, circuitBreaker, new AppMetrics());
     }
 
     /**
-     * Конструктор без resilience-обвязки — для тестов уровня ЛР 1-3,
-     * где retry/CB не задействованы.
+     * Конструктор без resilience — для тестов уровня ЛР 1-3.
      */
     public EventDispatcher(EventDeserializer deserializer,
                            List<ProjectionHandler> handlers,
                            TransactionManager transactionManager,
                            OffsetStore offsetStore) {
         this(deserializer, handlers, transactionManager, offsetStore,
-                RetryPolicy.noRetry(), CircuitBreakerFactory.disabled("test-no-op"));
+                RetryPolicy.noRetry(), CircuitBreakerFactory.disabled("test-no-op"),
+                new AppMetrics());
     }
 
     public CircuitBreaker circuitBreaker() {
         return circuitBreaker;
     }
 
-    /**
-     * Обрабатывает одну запись из Kafka в транзакции (с retry + CB).
-     *
-     * @throws SQLException                  если БД недоступна и retry исчерпан
-     * @throws CallNotPermittedException     если circuit breaker открыт
-     */
+    public AppMetrics metrics() {
+        return metrics;
+    }
+
     public DispatchResult dispatch(ConsumerRecord<String, String> record)
             throws SQLException, CallNotPermittedException {
-        DomainEvent event;
+        Timer.Sample latencySample = Timer.start(metrics.meterRegistry());
+        MDC.put("partition", String.valueOf(record.partition()));
+        MDC.put("offset", String.valueOf(record.offset()));
         try {
-            event = deserializer.deserialize(record.value());
-        } catch (EventDeserializationException e) {
-            log.error("Failed to deserialize event: partition={}, offset={}, error={}",
-                    record.partition(), record.offset(), e.getMessage());
-            advanceOffsetForPoisonPill(record);
-            return DispatchResult.POISON_PILL_SKIPPED;
+            DomainEvent event;
+            try {
+                event = deserializer.deserialize(record.value());
+            } catch (EventDeserializationException e) {
+                log.error("Failed to deserialize event: partition={}, offset={}, error={}",
+                        record.partition(), record.offset(), e.getMessage());
+                advanceOffsetForPoisonPill(record);
+                metrics.eventsPoisonPill().increment();
+                return DispatchResult.POISON_PILL_SKIPPED;
+            }
+
+            MDC.put("eventType", event.getClass().getSimpleName());
+            MDC.put("orderId", event.orderId());
+            log.debug("Dispatching event: type={}, orderId={}, partition={}, offset={}",
+                    event.getClass().getSimpleName(), event.orderId(), record.partition(), record.offset());
+
+            try {
+                executeResilient(() -> applyEventInTransaction(event, record));
+            } catch (SQLException | CallNotPermittedException e) {
+                metrics.eventsFailed().increment();
+                throw e;
+            }
+
+            metrics.eventsProcessed().increment();
+            log.debug("Event processed: type={}, orderId={}, partition={}, offset={}",
+                    event.getClass().getSimpleName(), event.orderId(), record.partition(), record.offset());
+            return DispatchResult.PROCESSED;
+        } finally {
+            latencySample.stop(metrics.projectionLatency());
+            MDC.remove("partition");
+            MDC.remove("offset");
+            MDC.remove("eventType");
+            MDC.remove("orderId");
         }
-
-        log.debug("Dispatching event: type={}, orderId={}, partition={}, offset={}",
-                event.getClass().getSimpleName(), event.orderId(), record.partition(), record.offset());
-
-        executeResilient(() -> applyEventInTransaction(event, record));
-
-        log.debug("Event processed: type={}, orderId={}, partition={}, offset={}",
-                event.getClass().getSimpleName(), event.orderId(), record.partition(), record.offset());
-        return DispatchResult.PROCESSED;
     }
 
     private void applyEventInTransaction(DomainEvent event,
@@ -134,10 +165,6 @@ public class EventDispatcher {
         ));
     }
 
-    /**
-     * Оборачивает работу с БД в retry + circuit breaker.
-     * Распаковывает обёртки Exception до исходного SQLException/CallNotPermittedException.
-     */
     private void executeResilient(SqlAction action) throws SQLException, CallNotPermittedException {
         try {
             retryPolicy.executeRunnable(() -> circuitBreaker.executeCallable(() -> {

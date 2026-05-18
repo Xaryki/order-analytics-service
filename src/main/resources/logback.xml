@@ -2,7 +2,12 @@
 <configuration>
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
-            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+            <!--
+              Structured-friendly pattern: каждое сообщение dispatcher'а несёт MDC
+              partition/offset/eventType/orderId. Если поле не задано, %X
+              выводит пустую строку — формат остаётся парсебельным.
+            -->
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [partition=%X{partition} offset=%X{offset} eventType=%X{eventType} orderId=%X{orderId}] - %msg%n</pattern>
         </encoder>
     </appender>
 

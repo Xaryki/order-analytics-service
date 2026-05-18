@@ -1,6 +1,7 @@
 package com.eventprojection.consumer;
 
 import com.eventprojection.dispatcher.EventDispatcher;
+import com.eventprojection.metrics.AppMetrics;
 import com.eventprojection.offset.OffsetStore;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
@@ -27,46 +28,46 @@ import java.util.concurrent.Future;
  * Главный цикл потребления событий из Kafka.
  * <p>
  * ЛР 3: exactly-once — подписка с {@link OffsetSeekingRebalanceListener},
- * offset сохраняется в БД внутри транзакции.
- * <p>
- * ЛР 4: устойчивость к сбоям PostgreSQL — pause/resume по состоянию
- * circuit breaker'а, seek на провалившийся offset.
- * <p>
- * ЛР 5: конкурентность — записи распределяются по партициям, для каждой
- * партиции запускается отдельный <b>virtual thread</b>. Внутри партиции
- * порядок сохраняется (так требуется для корректности проекций), но
- * партиции обрабатываются параллельно. Сам {@link KafkaConsumer} остаётся
- * в одном потоке (он не thread-safe): poll(), pause(), seek() и subscribe()
- * вызываются только из главного потока.
+ * offset сохраняется в БД внутри транзакции.<br>
+ * ЛР 4: pause/resume по состоянию circuit breaker'а, seek на failed offset.<br>
+ * ЛР 5: virtual thread per partition.<br>
+ * ЛР 6: метрики events.consumed и consumer.lag (обновляется раз в 5 секунд
+ * в потоке consumer'а, чтобы не нарушать однопоточность KafkaConsumer).
  */
 public class ConsumerLoop implements Runnable {
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerLoop.class);
+    private static final long LAG_UPDATE_INTERVAL_MS = 5_000;
 
     private final KafkaConsumer<String, String> consumer;
     private final EventDispatcher dispatcher;
     private final OffsetStore offsetStore;
     private final CircuitBreaker circuitBreaker;
+    private final AppMetrics metrics;
     private final String topic;
     private volatile boolean running = true;
     private boolean paused = false;
+    private long lastLagUpdateMs = 0;
 
     public ConsumerLoop(KafkaConsumer<String, String> consumer,
                         EventDispatcher dispatcher,
                         OffsetStore offsetStore,
                         String topic) {
-        this(consumer, dispatcher, offsetStore, dispatcher.circuitBreaker(), topic);
+        this(consumer, dispatcher, offsetStore, dispatcher.circuitBreaker(),
+                dispatcher.metrics(), topic);
     }
 
     public ConsumerLoop(KafkaConsumer<String, String> consumer,
                         EventDispatcher dispatcher,
                         OffsetStore offsetStore,
                         CircuitBreaker circuitBreaker,
+                        AppMetrics metrics,
                         String topic) {
         this.consumer = consumer;
         this.dispatcher = dispatcher;
         this.offsetStore = offsetStore;
         this.circuitBreaker = circuitBreaker;
+        this.metrics = metrics;
         this.topic = topic;
     }
 
@@ -83,10 +84,13 @@ public class ConsumerLoop implements Runnable {
                 syncPauseStateWithCircuitBreaker();
 
                 ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(500));
+                maybeUpdateConsumerLag();
+
                 if (records.isEmpty()) {
                     continue;
                 }
 
+                metrics.eventsConsumed().increment(records.count());
                 processBatch(records);
             }
         } catch (org.apache.kafka.common.errors.WakeupException e) {
@@ -106,11 +110,6 @@ public class ConsumerLoop implements Runnable {
         consumer.wakeup();
     }
 
-    /**
-     * Распределяет записи по партициям и параллельно обрабатывает каждую
-     * партицию в virtual thread. После завершения всех — выполняет seek
-     * для партиций, где обработка сорвалась (rewind на failed offset).
-     */
     private void processBatch(ConsumerRecords<String, String> records) {
         Map<TopicPartition, List<ConsumerRecord<String, String>>> byPartition = groupByPartition(records);
         List<PartitionResult> results = new ArrayList<>(byPartition.size());
@@ -145,11 +144,6 @@ public class ConsumerLoop implements Runnable {
         }
     }
 
-    /**
-     * Обрабатывает все записи одной партиции последовательно. Останавливается
-     * на первой неудачной записи и возвращает её, чтобы основной поток
-     * откатил offset.
-     */
     private PartitionResult processPartition(TopicPartition partition,
                                               List<ConsumerRecord<String, String>> records) {
         for (ConsumerRecord<String, String> record : records) {
@@ -169,10 +163,6 @@ public class ConsumerLoop implements Runnable {
         return PartitionResult.success(partition);
     }
 
-    /**
-     * Откатывает offset партиции на провалившуюся запись, чтобы при
-     * следующем poll() её получить и обработать заново.
-     */
     private void rewindToFailedRecord(ConsumerRecord<String, String> record) {
         TopicPartition tp = new TopicPartition(record.topic(), record.partition());
         try {
@@ -183,10 +173,6 @@ public class ConsumerLoop implements Runnable {
         }
     }
 
-    /**
-     * Подстраивает pause/resume под состояние circuit breaker'а.
-     * При OPEN — pause всех назначенных партиций, при CLOSED/HALF_OPEN — resume.
-     */
     private void syncPauseStateWithCircuitBreaker() {
         boolean cbOpen = circuitBreaker.getState() == CircuitBreaker.State.OPEN;
         Set<TopicPartition> assigned = consumer.assignment();
@@ -201,6 +187,37 @@ public class ConsumerLoop implements Runnable {
             consumer.resume(assigned);
             paused = false;
             log.info("Consumer resumed: circuit breaker is {}", circuitBreaker.getState());
+        }
+    }
+
+    /**
+     * Раз в {@link #LAG_UPDATE_INTERVAL_MS} миллисекунд считаем суммарный lag
+     * по всем назначенным партициям. Выполняется в потоке consumer'а, чтобы
+     * не нарушать его однопоточность.
+     */
+    private void maybeUpdateConsumerLag() {
+        long now = System.currentTimeMillis();
+        if (now - lastLagUpdateMs < LAG_UPDATE_INTERVAL_MS) {
+            return;
+        }
+        lastLagUpdateMs = now;
+
+        Set<TopicPartition> assigned = consumer.assignment();
+        if (assigned.isEmpty()) {
+            metrics.setConsumerLag(0);
+            return;
+        }
+        try {
+            Map<TopicPartition, Long> endOffsets = consumer.endOffsets(assigned, Duration.ofSeconds(2));
+            long lag = 0;
+            for (TopicPartition tp : assigned) {
+                long current = consumer.position(tp, Duration.ofSeconds(2));
+                long end = endOffsets.getOrDefault(tp, current);
+                lag += Math.max(0, end - current);
+            }
+            metrics.setConsumerLag(lag);
+        } catch (Exception e) {
+            log.debug("Failed to compute consumer lag: {}", e.getMessage());
         }
     }
 
