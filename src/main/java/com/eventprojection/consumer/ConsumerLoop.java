@@ -18,6 +18,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Главный цикл потребления событий из Kafka.
@@ -25,15 +29,15 @@ import java.util.Set;
  * ЛР 3: exactly-once — подписка с {@link OffsetSeekingRebalanceListener},
  * offset сохраняется в БД внутри транзакции.
  * <p>
- * ЛР 4: устойчивость к сбоям PostgreSQL —
- * <ul>
- *   <li>при открытии circuit breaker'а consumer ставится на паузу
- *       (poll() продолжает работать, но записи не возвращаются);</li>
- *   <li>при закрытии CB consumer возобновляет обработку;</li>
- *   <li>при сбое транзакции offset партиции откатывается на провалившуюся
- *       запись (seek), чтобы при следующем poll() её обработать заново.
- *       Так события не теряются за время недоступности БД.</li>
- * </ul>
+ * ЛР 4: устойчивость к сбоям PostgreSQL — pause/resume по состоянию
+ * circuit breaker'а, seek на провалившийся offset.
+ * <p>
+ * ЛР 5: конкурентность — записи распределяются по партициям, для каждой
+ * партиции запускается отдельный <b>virtual thread</b>. Внутри партиции
+ * порядок сохраняется (так требуется для корректности проекций), но
+ * партиции обрабатываются параллельно. Сам {@link KafkaConsumer} остаётся
+ * в одном потоке (он не thread-safe): poll(), pause(), seek() и subscribe()
+ * вызываются только из главного потока.
  */
 public class ConsumerLoop implements Runnable {
 
@@ -83,10 +87,7 @@ public class ConsumerLoop implements Runnable {
                     continue;
                 }
 
-                if (!processBatch(records)) {
-                    // Сбой БД — выходим из обработки batch'а, ждём восстановления
-                    continue;
-                }
+                processBatch(records);
             }
         } catch (org.apache.kafka.common.errors.WakeupException e) {
             if (running) {
@@ -106,31 +107,66 @@ public class ConsumerLoop implements Runnable {
     }
 
     /**
-     * Обрабатывает batch записей. Возвращает {@code true} если все записи
-     * обработаны успешно, {@code false} если был сбой БД и обработка
-     * прервана (offset откачен, следующий poll получит запись заново).
+     * Распределяет записи по партициям и параллельно обрабатывает каждую
+     * партицию в virtual thread. После завершения всех — выполняет seek
+     * для партиций, где обработка сорвалась (rewind на failed offset).
      */
-    private boolean processBatch(ConsumerRecords<String, String> records) {
+    private void processBatch(ConsumerRecords<String, String> records) {
         Map<TopicPartition, List<ConsumerRecord<String, String>>> byPartition = groupByPartition(records);
+        List<PartitionResult> results = new ArrayList<>(byPartition.size());
 
-        for (var entry : byPartition.entrySet()) {
-            for (ConsumerRecord<String, String> record : entry.getValue()) {
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<PartitionResult>> futures = new ArrayList<>(byPartition.size());
+            for (var entry : byPartition.entrySet()) {
+                TopicPartition tp = entry.getKey();
+                List<ConsumerRecord<String, String>> partitionRecords = entry.getValue();
+                futures.add(executor.submit(() -> processPartition(tp, partitionRecords)));
+            }
+            for (Future<PartitionResult> future : futures) {
                 try {
-                    dispatcher.dispatch(record);
-                } catch (CallNotPermittedException | SQLException e) {
-                    log.warn("Failed to process record (will retry after recovery): " +
-                                    "partition={}, offset={}, error={}",
-                            record.partition(), record.offset(), e.getMessage());
-                    rewindToFailedRecord(record);
-                    return false;
-                } catch (Exception e) {
-                    log.error("Unexpected error processing record: partition={}, offset={}",
-                            record.partition(), record.offset(), e);
-                    throw new RuntimeException("Stopping consumer loop after unexpected failure", e);
+                    results.add(future.get());
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Interrupted while waiting for partition workers", ie);
+                } catch (ExecutionException ee) {
+                    Throwable cause = ee.getCause();
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new RuntimeException("Partition worker failed", cause);
                 }
             }
         }
-        return true;
+
+        for (PartitionResult r : results) {
+            if (r.isFailed()) {
+                rewindToFailedRecord(r.failedRecord());
+            }
+        }
+    }
+
+    /**
+     * Обрабатывает все записи одной партиции последовательно. Останавливается
+     * на первой неудачной записи и возвращает её, чтобы основной поток
+     * откатил offset.
+     */
+    private PartitionResult processPartition(TopicPartition partition,
+                                              List<ConsumerRecord<String, String>> records) {
+        for (ConsumerRecord<String, String> record : records) {
+            try {
+                dispatcher.dispatch(record);
+            } catch (CallNotPermittedException | SQLException e) {
+                log.warn("Failed to process record (will retry after recovery): " +
+                                "partition={}, offset={}, error={}",
+                        record.partition(), record.offset(), e.getMessage());
+                return PartitionResult.failed(partition, record);
+            } catch (Exception e) {
+                log.error("Unexpected error processing record: partition={}, offset={}",
+                        record.partition(), record.offset(), e);
+                throw new RuntimeException("Partition " + partition + " failed unexpectedly", e);
+            }
+        }
+        return PartitionResult.success(partition);
     }
 
     /**
@@ -176,5 +212,17 @@ public class ConsumerLoop implements Runnable {
             grouped.computeIfAbsent(tp, k -> new ArrayList<>()).add(record);
         }
         return grouped;
+    }
+
+    private record PartitionResult(TopicPartition partition, ConsumerRecord<String, String> failedRecord) {
+        static PartitionResult success(TopicPartition p) {
+            return new PartitionResult(p, null);
+        }
+        static PartitionResult failed(TopicPartition p, ConsumerRecord<String, String> r) {
+            return new PartitionResult(p, r);
+        }
+        boolean isFailed() {
+            return failedRecord != null;
+        }
     }
 }

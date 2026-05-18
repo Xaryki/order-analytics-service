@@ -10,6 +10,7 @@ import com.eventprojection.dispatcher.EventDispatcher;
 import com.eventprojection.handler.OrderProjectionHandler;
 import com.eventprojection.handler.ProjectionHandler;
 import com.eventprojection.handler.UserStatsHandler;
+import com.eventprojection.http.HttpApiServer;
 import com.eventprojection.offset.OffsetStore;
 import com.eventprojection.offset.PostgresOffsetStore;
 import com.eventprojection.resilience.CircuitBreakerFactory;
@@ -21,6 +22,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 
@@ -28,7 +30,7 @@ public class App {
 
     private static final Logger log = LoggerFactory.getLogger(App.class);
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
         log.info("Starting Event Projection Service...");
 
         AppConfig config = AppConfig.fromEnv();
@@ -44,7 +46,6 @@ public class App {
         OffsetStore offsetStore = new PostgresOffsetStore(dataSource);
         TransactionManager transactionManager = new TransactionManager(dataSource);
 
-        // ЛР 4: retry + circuit breaker для защиты от сбоев БД
         RetryPolicy retryPolicy = new RetryPolicy(
                 config.retryMaxAttempts(),
                 config.retryInitialDelayMs(),
@@ -79,13 +80,18 @@ public class App {
         Thread consumerThread = new Thread(consumerLoop, "consumer-loop");
         consumerThread.start();
 
-        log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, exactly-once: enabled, " +
-                        "retry={}x backoff={}ms, CB failureRate={}%",
+        // ЛР 5: HTTP read-only API (virtual thread per request)
+        HttpApiServer httpServer = new HttpApiServer(config.httpPort(), dataSource);
+        httpServer.start();
+
+        log.info("Event Projection Service started. Kafka topic: {}, HTTP port: {}, " +
+                        "exactly-once: enabled, retry={}x backoff={}ms, CB failureRate={}%",
                 config.kafkaTopic(), config.httpPort(),
                 config.retryMaxAttempts(), config.retryInitialDelayMs(), config.cbFailureRateThreshold());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Shutting down...");
+            httpServer.stop(5);
             consumerLoop.shutdown();
             try {
                 consumerThread.join(10_000);
